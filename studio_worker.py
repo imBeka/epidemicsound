@@ -28,11 +28,15 @@ import dataclasses
 import logging
 import os
 import re
+import shutil
 from typing import Optional, Protocol
 
 log = logging.getLogger("studio")
 
-STUDIO_URL = os.environ.get("ES_STUDIO_URL", "https://www.epidemicsound.com/studio/")
+STUDIO_URL = os.environ.get(
+    "ES_STUDIO_URL",
+    "https://www.epidemicsound.com/studio/sample-starter?view=new-video",
+)
 PROFILE_DIR = os.environ.get("ES_PROFILE_DIR", os.path.abspath("./es_profile"))
 
 SELECTORS = {
@@ -53,7 +57,8 @@ class AbstractSession(Protocol):
     """Lets us swap a fake session in tests."""
     async def start(self) -> None: ...
     async def ensure_logged_in(self) -> None: ...
-    async def soundtrack(self, video_path: str, out_path: str, timeout_ms: int) -> str: ...
+    async def soundtrack(self, video_path: str, out_path: str, timeout_ms: int,
+                         description: Optional[str] = None) -> str: ...
     async def close(self) -> None: ...
 
 
@@ -84,7 +89,10 @@ class StudioSession:
     async def ensure_logged_in(self) -> None:
         from playwright.async_api import TimeoutError as PWTimeout
         try:
-            await self.page.goto(STUDIO_URL, wait_until="domcontentloaded", timeout=60000)
+            await self.page.goto(
+                "https://www.epidemicsound.com/studio/",
+                wait_until="domcontentloaded", timeout=60000,
+            )
         except PWTimeout as e:
             raise StudioError(f"Couldn't open Studio: {e}")
         if SELECTORS["logged_out_marker"] in self.page.url:
@@ -92,19 +100,46 @@ class StudioSession:
         log.info("Studio session is logged in (url=%s)", self.page.url)
 
     async def soundtrack(self, video_path: str, out_path: str,
-                         timeout_ms: int = 300_000) -> str:
+                         timeout_ms: int = 300_000,
+                         description: Optional[str] = None) -> str:
         from playwright.async_api import TimeoutError as PWTimeout
         page = self.page
 
-        await page.goto(STUDIO_URL, wait_until="domcontentloaded", timeout=60000)
+        await page.goto(STUDIO_URL, wait_until="networkidle", timeout=90000)
         if SELECTORS["logged_out_marker"] in page.url:
             raise StudioError("Session expired — re-run login.py.")
 
+        # Debug: save a screenshot so we can inspect the rendered page if the
+        # upload button is missing. Retrieve with:
+        #   docker cp epidemicsound-bot-1:/tmp/studio_nav.png .
+        try:
+            await page.screenshot(path="/tmp/studio_nav.png", full_page=True)
+        except Exception:
+            pass
+
         # --- upload ---------------------------------------------------------
-        async with page.expect_file_chooser(timeout=30000) as fc:
-            await page.get_by_role("button", name=SELECTORS["upload_button"], exact=True).click()
-        await (await fc.value).set_files(video_path)
+        # Try set_input_files directly first (most reliable in headless mode);
+        # fall back to file-chooser via button click if no input is present.
+        file_input = page.locator('input[type="file"]').first
+        if await file_input.count() > 0:
+            await file_input.set_input_files(video_path)
+        else:
+            async with page.expect_file_chooser(timeout=30000) as fc:
+                await page.get_by_role(
+                    "button", name=SELECTORS["upload_button"], exact=True
+                ).click()
+            await (await fc.value).set_files(video_path)
         log.info("Uploaded %s", os.path.basename(video_path))
+
+        # --- optional description -------------------------------------------
+        if description:
+            desc_field = page.get_by_placeholder(re.compile(r"describe.*project", re.I))
+            try:
+                if await desc_field.count() > 0:
+                    await desc_field.fill(description, timeout=5000)
+                    log.info("Filled description (%d chars)", len(description))
+            except Exception:
+                log.warning("Could not fill description field — continuing.")
 
         # --- kick off generation --------------------------------------------
         await page.get_by_role("button", name=SELECTORS["create_soundtrack_button"]).click()
@@ -158,6 +193,7 @@ class Job:
     out_path: str
     status_chat_id: Optional[int] = None
     status_message_id: Optional[int] = None
+    description: Optional[str] = None
 
 
 class StudioWorker:
@@ -193,8 +229,11 @@ class StudioWorker:
             job = await self.queue.get()
             try:
                 await self._set_status(job, "🎬 Soundtracking in Epidemic Studio… (up to a few minutes)")
-                await self.session.soundtrack(job.video_path, job.out_path,
-                                              timeout_ms=self.job_timeout_ms)
+                await self.session.soundtrack(
+                    job.video_path, job.out_path,
+                    timeout_ms=self.job_timeout_ms,
+                    description=job.description,
+                )
                 with open(job.out_path, "rb") as fh:
                     await self.bot.send_video(
                         chat_id=job.chat_id, video=fh,
@@ -206,12 +245,7 @@ class StudioWorker:
                 await self.bot.send_message(chat_id=job.chat_id, text=f"❌ {e}")
                 await self._set_status(job, "❌ Failed.")
             finally:
-                for p in (job.video_path, job.out_path):
-                    try:
-                        if os.path.exists(p):
-                            os.remove(p)
-                    except OSError:
-                        pass
+                shutil.rmtree(os.path.dirname(job.video_path), ignore_errors=True)
                 self.queue.task_done()
 
     async def stop(self) -> None:

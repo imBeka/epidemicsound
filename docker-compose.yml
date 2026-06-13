@@ -1,0 +1,39 @@
+# Epidemic Sound Studio Bot
+#
+# Prerequisites:
+#   1. Run `python login.py` locally to populate ./es_profile/ (one-time, needs visible browser)
+#   2. Copy .env.example -> .env and fill in all values
+#   3. docker compose up -d
+#
+# The self-hosted Bot API server lifts Telegram's 20 MB download cap to ~2 GB,
+# which is required for Studio's 600 MB video limit.
+
+services:
+  telegram-bot-api:
+    image: aiogram/telegram-bot-api:latest
+    restart: unless-stopped
+    environment:
+      TELEGRAM_API_ID: ${TELEGRAM_API_ID:?Set TELEGRAM_API_ID in .env — get it from https://my.telegram.org}
+      TELEGRAM_API_HASH: ${TELEGRAM_API_HASH:?Set TELEGRAM_API_HASH in .env — get it from https://my.telegram.org}
+      TELEGRAM_LOCAL: "true"
+    volumes:
+      - botapi-data:/var/lib/telegram-bot-api
+
+  bot:
+    build: .
+    restart: unless-stopped
+    depends_on:
+      - telegram-bot-api
+    environment:
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:?Set TELEGRAM_BOT_TOKEN in .env}
+      # Trailing /bot is required — PTB appends <TOKEN>/<endpoint> directly to this.
+      TELEGRAM_BOT_API_URL: ${TELEGRAM_BOT_API_URL:-http://telegram-bot-api:8081/bot}
+      ES_HEADLESS: ${ES_HEADLESS:-1}
+    volumes:
+      # Pre-populated login session from the host (run login.py first).
+      - ./es_profile:/app/es_profile
+      # Shared with the local API server so PTB can resolve local file paths.
+      - botapi-data:/var/lib/telegram-bot-api:ro
+
+volumes:
+  botapi-data:
