@@ -1,0 +1,5 @@
+python-telegram-bot>=21.0
+requests>=2.31
+
+# For the browser-automation approach (bot_studio.py):
+playwright>=1.44

@@ -1,0 +1,16 @@
+# Environment
+.env
+
+# Browser session (contains login cookies — never commit)
+es_profile/
+
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+
+# Temp files from the bot
+/tmp/
+*.mp4
+*.mov
+*.webm
