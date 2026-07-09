@@ -89,10 +89,7 @@ class StudioSession:
     async def ensure_logged_in(self) -> None:
         from playwright.async_api import TimeoutError as PWTimeout
         try:
-            await self.page.goto(
-                "https://www.epidemicsound.com/studio/",
-                wait_until="domcontentloaded", timeout=60000,
-            )
+            await self.page.goto(STUDIO_URL, wait_until="networkidle", timeout=60000)
         except PWTimeout as e:
             raise StudioError(f"Couldn't open Studio: {e}")
         if SELECTORS["logged_out_marker"] in self.page.url:
@@ -124,10 +121,17 @@ class StudioSession:
         if await file_input.count() > 0:
             await file_input.set_input_files(video_path)
         else:
+            upload_btn = page.get_by_role("button", name=SELECTORS["upload_button"], exact=True)
+            try:
+                await upload_btn.wait_for(state="visible", timeout=30000)
+            except PWTimeout:
+                raise StudioError(
+                    "Upload button not found — the Studio UI may have changed. "
+                    "Re-run `playwright codegen https://www.epidemicsound.com/studio/` "
+                    "and update SELECTORS['upload_button']."
+                )
             async with page.expect_file_chooser(timeout=30000) as fc:
-                await page.get_by_role(
-                    "button", name=SELECTORS["upload_button"], exact=True
-                ).click()
+                await upload_btn.click()
             await (await fc.value).set_files(video_path)
         log.info("Uploaded %s", os.path.basename(video_path))
 
